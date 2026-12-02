@@ -337,6 +337,33 @@ input[type='color'] {
   gap: 6px;
 }
 
+.effects-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.effect-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 2px;
+  padding: 8px;
+}
+.effect-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.effect-row-head select {
+  flex: 1;
+}
+.effect-params {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 /* ---------- layers ---------- */
 .layers-panel {
   display: flex;
@@ -518,6 +545,17 @@ input[type='color'] {
   padding-bottom: 8px;
   font-size: 11px;
 }
+.overlay-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.kind-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .error-text {
   color: var(--danger);
   font-size: 10px;

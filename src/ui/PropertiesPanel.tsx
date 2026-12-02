@@ -1,9 +1,17 @@
+import { nanoid } from 'nanoid';
 import { useStore } from '../store/useStore';
-import type { BlendMode, Fill, GeneratorKind, Module } from '../types';
+import type { BlendMode, Effect, EffectKind, Fill, GeneratorKind, Module } from '../types';
 import { GENERATOR_LABELS } from '../engine/generators';
+import { EFFECT_LABELS, colorToParam, defaultEffectParams } from '../engine/effects';
 
 const BLEND_MODES: BlendMode[] = ['normal', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion'];
 const GENERATOR_KINDS = Object.keys(GENERATOR_LABELS) as GeneratorKind[];
+const EFFECT_KINDS = Object.keys(EFFECT_LABELS) as EffectKind[];
+const COLOR_PARAM_KEYS = new Set(['colorA', 'colorB', 'colorC']);
+
+function hexFromParam(n: number): string {
+  return `#${Math.round(n).toString(16).padStart(6, '0')}`;
+}
 
 function NumberField({ label, value, onChange, step = 1 }: { label: string; value: number; onChange: (v: number) => void; step?: number }) {
   return (
@@ -226,6 +234,107 @@ export function PropertiesPanel() {
       </label>
       <hr />
       <FillEditor module={module} />
+      <hr />
+      <EffectsEditor module={module} />
+    </div>
+  );
+}
+
+function EffectsEditor({ module }: { module: Module }) {
+  const updateModule = useStore((s) => s.updateModule);
+
+  function setEffects(effects: Effect[]) {
+    updateModule(module.id, { effects });
+  }
+
+  function addEffect() {
+    const kind: EffectKind = 'duotone';
+    const effect: Effect = { id: nanoid(8), kind, enabled: true, amount: 0.8, params: defaultEffectParams(kind), animated: false, animationSpeed: 1 };
+    setEffects([...module.effects, effect]);
+  }
+
+  function updateEffect(id: string, patch: Partial<Effect>) {
+    setEffects(module.effects.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+  }
+
+  function removeEffect(id: string) {
+    setEffects(module.effects.filter((e) => e.id !== id));
+  }
+
+  function moveEffect(id: string, dir: -1 | 1) {
+    const idx = module.effects.findIndex((e) => e.id === id);
+    const next = idx + dir;
+    if (next < 0 || next >= module.effects.length) return;
+    const copy = [...module.effects];
+    [copy[idx], copy[next]] = [copy[next], copy[idx]];
+    setEffects(copy);
+  }
+
+  return (
+    <div className="effects-editor">
+      <div className="panel-heading">Effects</div>
+      {module.effects.length === 0 && <div className="hint">No effects on this module yet.</div>}
+      {module.effects.map((effect, i) => (
+        <div key={effect.id} className="effect-row">
+          <div className="effect-row-head">
+            <input type="checkbox" checked={effect.enabled} onChange={(e) => updateEffect(effect.id, { enabled: e.target.checked })} />
+            <select value={effect.kind} onChange={(e) => { const kind = e.target.value as EffectKind; updateEffect(effect.id, { kind, params: defaultEffectParams(kind) }); }}>
+              {EFFECT_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {EFFECT_LABELS[k]}
+                </option>
+              ))}
+            </select>
+            <button className="icon-btn" disabled={i === 0} onClick={() => moveEffect(effect.id, -1)}>
+              ↑
+            </button>
+            <button className="icon-btn" disabled={i === module.effects.length - 1} onClick={() => moveEffect(effect.id, 1)}>
+              ↓
+            </button>
+            <button className="icon-btn danger" onClick={() => removeEffect(effect.id)}>
+              ✕
+            </button>
+          </div>
+          <label className="field slider-field">
+            <span>Amount {effect.amount.toFixed(2)}</span>
+            <input type="range" min={0} max={1} step={0.01} value={effect.amount} onChange={(e) => updateEffect(effect.id, { amount: Number(e.target.value) })} />
+          </label>
+          <div className="effect-params">
+            {Object.entries(effect.params).map(([key, value]) => (
+              <label key={key} className={COLOR_PARAM_KEYS.has(key) ? 'field inline' : 'field slider-field'}>
+                <span>{key}</span>
+                {COLOR_PARAM_KEYS.has(key) ? (
+                  <input
+                    type="color"
+                    value={hexFromParam(value)}
+                    onChange={(e) => updateEffect(effect.id, { params: { ...effect.params, [key]: colorToParam(e.target.value) } })}
+                  />
+                ) : (
+                  <input
+                    type="range"
+                    min={0}
+                    max={key === 'levels' || key === 'bands' ? 16 : key.includes('size') || key === 'distance' || key === 'strength' ? 60 : 2}
+                    step={key === 'levels' || key === 'bands' ? 1 : 0.01}
+                    value={value}
+                    onChange={(e) => updateEffect(effect.id, { params: { ...effect.params, [key]: Number(e.target.value) } })}
+                  />
+                )}
+              </label>
+            ))}
+          </div>
+          <div className="field inline">
+            <span>Animate</span>
+            <input type="checkbox" checked={effect.animated} onChange={(e) => updateEffect(effect.id, { animated: e.target.checked })} />
+          </div>
+          {effect.animated && (
+            <label className="field slider-field">
+              <span>Speed {effect.animationSpeed.toFixed(2)}</span>
+              <input type="range" min={0.05} max={3} step={0.05} value={effect.animationSpeed} onChange={(e) => updateEffect(effect.id, { animationSpeed: Number(e.target.value) })} />
+            </label>
+          )}
+        </div>
+      ))}
+      <button onClick={addEffect}>+ Add effect</button>
     </div>
   );
 }

@@ -26,6 +26,10 @@ export function CompositionCanvas() {
         renderer.destroy();
         return;
       }
+      // project.canvas may have changed (e.g. the demo project finished
+      // loading) between this effect's mount and Pixi actually finishing its
+      // own async init — resync against the live store state now.
+      renderer.resizeCanvas(useStore.getState().project.canvas);
       host?.appendChild(renderer.canvasElement);
       activeRenderer.current = renderer;
       renderer.setOnMediaReady(() => forceTick());
@@ -51,7 +55,7 @@ export function CompositionCanvas() {
   }, [project.canvas.width, project.canvas.height, project.canvas.backgroundColor]);
 
   useEffect(() => {
-    rendererRef.current?.sync(project.modules, media, palette);
+    rendererRef.current?.sync(project.modules, media, palette, project.overlay);
   });
 
   useEffect(() => {

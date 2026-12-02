@@ -37,6 +37,13 @@ export const BUILTIN_PALETTES: Palette[] = [
     lockedIndices: [],
     builtin: true,
   },
+  {
+    id: 'specimen',
+    name: 'Specimen',
+    colors: ['#2E0F23', '#120611', '#B6AEDE', '#7FD9CB', '#E8463A'],
+    lockedIndices: [],
+    builtin: true,
+  },
 ];
 
 export function clonePalette(p: Palette, idOverride?: string): Palette {

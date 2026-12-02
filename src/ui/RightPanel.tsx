@@ -3,14 +3,16 @@ import { PropertiesPanel } from './PropertiesPanel';
 import { LayersPanel } from './LayersPanel';
 import { PaletteBar } from './PaletteBar';
 import { MediaLibraryPanel } from './MediaLibraryPanel';
+import { OverlayPanel } from './OverlayPanel';
 
-type Tab = 'properties' | 'layers' | 'palette' | 'media';
+type Tab = 'properties' | 'layers' | 'palette' | 'media' | 'overlay';
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'properties', label: 'Properties' },
   { id: 'layers', label: 'Layers' },
   { id: 'palette', label: 'Palette' },
   { id: 'media', label: 'Media' },
+  { id: 'overlay', label: 'Overlay' },
 ];
 
 export function RightPanel() {
@@ -30,6 +32,7 @@ export function RightPanel() {
         {tab === 'layers' && <LayersPanel />}
         {tab === 'palette' && <PaletteBar />}
         {tab === 'media' && <MediaLibraryPanel />}
+        {tab === 'overlay' && <OverlayPanel />}
       </div>
     </aside>
   );

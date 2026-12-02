@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { nanoid } from 'nanoid';
-import type { CanvasSettings, MediaAsset, Module, Palette, Project } from '../types';
+import type { CanvasSettings, MediaAsset, Module, OverlaySettings, Palette, Project } from '../types';
 import { BUILTIN_PALETTES, clonePalette } from '../engine/palettes';
 import { CANVAS_PRESETS } from '../engine/canvasPresets';
 import { DEFAULT_LAYOUT_PARAMS, generateLayout } from '../engine/layoutGenerators';
@@ -87,6 +87,9 @@ interface StoreState {
 
   // canvas
   setCanvasSettings: (patch: Partial<CanvasSettings>) => void;
+
+  // overlay
+  updateOverlay: (patch: Partial<OverlaySettings>) => void;
 
   // media
   addMedia: (asset: MediaAsset) => void;
@@ -312,6 +315,11 @@ export const useStore = create<StoreState>((set, get) => ({
   setCanvasSettings: (patch) => {
     const state = get();
     set({ past: pushHistory(state), future: [], project: touch({ ...state.project, canvas: { ...state.project.canvas, ...patch } }) });
+  },
+
+  updateOverlay: (patch) => {
+    const state = get();
+    set({ project: touch({ ...state.project, overlay: { ...state.project.overlay, ...patch } }) });
   },
 
   addMedia: (asset) => {

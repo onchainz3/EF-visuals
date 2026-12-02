@@ -1,6 +1,10 @@
 import { Application, Container, Graphics, Rectangle, Sprite, Texture, type BLEND_MODES } from 'pixi.js';
-import type { CanvasSettings, Fill, MediaAsset, Module, Palette } from '../types';
+import type { CanvasSettings, Effect, Fill, MediaAsset, Module, OverlaySettings, Palette } from '../types';
 import { renderGenerator, ANIMATED_GENERATORS } from './generators';
+import { applyEffects } from './effects';
+import { buildOverlay } from './overlayRenderer';
+
+const OVERLAY_Z_INDEX = 1_000_000;
 
 const GENERATOR_MAX_DIM = 640;
 const GENERATOR_UPDATE_INTERVAL = 1000 / 14; // throttle redraw of procedural canvases
@@ -20,6 +24,8 @@ interface ModuleNode {
   generatorCanvas?: HTMLCanvasElement;
   generatorCtx?: CanvasRenderingContext2D;
   mediaId?: string;
+  /** True when the last raster draw used a not-yet-loaded-media placeholder. */
+  rasterPlaceholder?: boolean;
 }
 
 function fillSignature(fill: Fill): string {
@@ -45,19 +51,53 @@ function cropRectSignature(fill: Fill): string {
   return '';
 }
 
+function effectsSignature(effects: Effect[]): string {
+  return effects
+    .filter((e) => e.enabled)
+    .map((e) => `${e.kind}:${e.amount}:${e.animated}:${e.animationSpeed}:${JSON.stringify(e.params)}`)
+    .join('|');
+}
+
+function hasActiveEffects(effects: Effect[]): boolean {
+  return effects.some((e) => e.enabled && e.amount > 0);
+}
+
+function needsContinuousRedraw(module: Module): boolean {
+  if (module.fill.kind === 'video') return true;
+  if (module.fill.kind === 'generator' && ANIMATED_GENERATORS.has(module.fill.generator)) return true;
+  return module.effects.some((e) => e.enabled && e.animated && e.amount > 0);
+}
+
 export class FieldRenderer {
   app: Application;
   root: Container;
+  private overlayLayer: Container;
+  private backgroundRect: Graphics;
   private nodes = new Map<string, ModuleNode>();
   private mediaTextures = new Map<string, MediaTextureEntry>();
   private pendingMedia = new Set<string>();
   private elapsed = 0;
   private onMediaReady?: () => void;
+  private lastMedia: Record<string, MediaAsset> = {};
+  private canvasSize = { w: 0, h: 0 };
   ready = false;
 
   constructor() {
     this.app = new Application();
     this.root = new Container();
+    this.overlayLayer = new Container();
+    this.overlayLayer.zIndex = OVERLAY_Z_INDEX;
+    this.overlayLayer.eventMode = 'none';
+    // A real, exportable fill — the renderer's own GPU clear colour isn't
+    // part of any extractable container, so without this the background
+    // would be missing (transparent/white) from exported images.
+    this.backgroundRect = new Graphics();
+    this.backgroundRect.zIndex = -OVERLAY_Z_INDEX;
+  }
+
+  private drawBackground(settings: CanvasSettings) {
+    this.backgroundRect.clear();
+    this.backgroundRect.rect(0, 0, settings.width, settings.height).fill(settings.backgroundColor);
   }
 
   get canvasElement(): HTMLCanvasElement {
@@ -74,10 +114,14 @@ export class FieldRenderer {
       autoDensity: true,
     });
     this.root.sortableChildren = true;
+    this.drawBackground(settings);
+    this.root.addChild(this.backgroundRect);
+    this.root.addChild(this.overlayLayer);
     this.app.stage.addChild(this.root);
     this.app.ticker.add((ticker) => {
       this.elapsed += ticker.deltaMS / 1000;
     });
+    this.canvasSize = { w: settings.width, h: settings.height };
     this.ready = true;
   }
 
@@ -89,6 +133,8 @@ export class FieldRenderer {
     if (!this.ready) return;
     this.app.renderer.resize(settings.width, settings.height);
     this.app.renderer.background.color = settings.backgroundColor;
+    this.drawBackground(settings);
+    this.canvasSize = { w: settings.width, h: settings.height };
   }
 
   private getOrLoadMediaTexture(asset: MediaAsset): MediaTextureEntry | null {
@@ -124,43 +170,73 @@ export class FieldRenderer {
     return null;
   }
 
-  private buildContent(module: Module, media: Record<string, MediaAsset>, palette: Palette | null, node?: ModuleNode): Sprite | Graphics {
+  /** Draws the module's base fill (no effects) into a 2D canvas context at
+   *  that canvas's own resolution. Shared by the raster path below and by
+   *  the generator/gradient fast paths. Returns false while image/video
+   *  media is still loading (a placeholder was drawn instead). */
+  private drawBaseFill(ctx: CanvasRenderingContext2D, w: number, h: number, module: Module, media: Record<string, MediaAsset>, palette: Palette | null): boolean {
     const fill = module.fill;
+    ctx.clearRect(0, 0, w, h);
 
     if (fill.kind === 'color') {
-      const g = new Graphics();
+      ctx.fillStyle = fill.color;
+      ctx.fillRect(0, 0, w, h);
+      return true;
+    }
+
+    if (fill.kind === 'gradient') {
+      const rad = (fill.angle * Math.PI) / 180;
+      const grad = ctx.createLinearGradient(w / 2 - Math.cos(rad) * w, h / 2 - Math.sin(rad) * h, w / 2 + Math.cos(rad) * w, h / 2 + Math.sin(rad) * h);
+      fill.stops.forEach((s) => grad.addColorStop(s.offset, s.color));
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, w, h);
+      return true;
+    }
+
+    if (fill.kind === 'generator') {
+      renderGenerator(ctx, { width: w, height: h, fill, palette, time: this.elapsed });
+      return true;
+    }
+
+    // image / video
+    const asset = media[fill.mediaId];
+    if (!asset) {
+      ctx.fillStyle = '#2a2a2a';
+      ctx.fillRect(0, 0, w, h);
+      return false;
+    }
+    const entry = this.getOrLoadMediaTexture(asset);
+    if (!entry) {
+      ctx.fillStyle = '#1a1a1a';
+      ctx.fillRect(0, 0, w, h);
+      return false;
+    }
+    const crop = fill.crop;
+    const sx = crop.x * entry.width;
+    const sy = crop.y * entry.height;
+    const sw = Math.max(1, crop.w * entry.width);
+    const sh = Math.max(1, crop.h * entry.height);
+    try {
+      ctx.drawImage(entry.el, sx, sy, sw, sh, 0, 0, w, h);
+    } catch {
+      ctx.fillStyle = '#1a1a1a';
+      ctx.fillRect(0, 0, w, h);
+    }
+    return true;
+  }
+
+  private buildContent(module: Module, media: Record<string, MediaAsset>, palette: Palette | null, node?: ModuleNode): Sprite | Graphics {
+    const fill = module.fill;
+    const hasEffects = hasActiveEffects(module.effects);
+
+    if (!hasEffects && fill.kind === 'color') {
+      const g = node?.content instanceof Graphics ? node.content : new Graphics();
+      g.clear();
       g.rect(0, 0, module.w, module.h).fill(fill.color);
       return g;
     }
 
-    if (fill.kind === 'gradient') {
-      const canvas = node?.generatorCanvas ?? document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round(Math.min(module.w, GENERATOR_MAX_DIM)));
-      canvas.height = Math.max(1, Math.round(Math.min(module.h, GENERATOR_MAX_DIM)));
-      const ctx = canvas.getContext('2d')!;
-      const rad = (fill.angle * Math.PI) / 180;
-      const w = canvas.width;
-      const h = canvas.height;
-      const grad = ctx.createLinearGradient(
-        w / 2 - Math.cos(rad) * w,
-        h / 2 - Math.sin(rad) * h,
-        w / 2 + Math.cos(rad) * w,
-        h / 2 + Math.sin(rad) * h,
-      );
-      fill.stops.forEach((s) => grad.addColorStop(s.offset, s.color));
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, w, h);
-      const sprite = node?.content instanceof Sprite ? node.content : new Sprite();
-      sprite.texture = Texture.from(canvas);
-      sprite.width = module.w;
-      sprite.height = module.h;
-      if (node) {
-        node.generatorCanvas = canvas;
-      }
-      return sprite;
-    }
-
-    if (fill.kind === 'image' || fill.kind === 'video') {
+    if (!hasEffects && (fill.kind === 'image' || fill.kind === 'video')) {
       const asset = media[fill.mediaId];
       const sprite = node?.content instanceof Sprite ? node.content : new Sprite();
       if (!asset) {
@@ -192,18 +268,23 @@ export class FieldRenderer {
       return sprite;
     }
 
-    // generator
+    // gradient, generator, or any fill kind with effects enabled: rasterise
+    // to an offscreen canvas so effects can run as plain pixel ops.
     const canvas = node?.generatorCanvas ?? document.createElement('canvas');
     const dim = this.generatorCanvasSize(module);
     canvas.width = dim.w;
     canvas.height = dim.h;
     const ctx = canvas.getContext('2d')!;
-    renderGenerator(ctx, { width: dim.w, height: dim.h, fill, palette, time: this.elapsed });
+    const ready = this.drawBaseFill(ctx, dim.w, dim.h, module, media, palette);
+    if (hasEffects) applyEffects(ctx, dim.w, dim.h, module.effects, this.elapsed);
     const sprite = node?.content instanceof Sprite ? node.content : new Sprite();
     sprite.texture = Texture.from(canvas);
     sprite.width = module.w;
     sprite.height = module.h;
-    if (node) node.generatorCanvas = canvas;
+    if (node) {
+      node.generatorCanvas = canvas;
+      node.rasterPlaceholder = !ready;
+    }
     return sprite;
   }
 
@@ -223,14 +304,16 @@ export class FieldRenderer {
     node.content.position.set(0, 0);
   }
 
-  sync(modules: Module[], media: Record<string, MediaAsset>, palette: Palette | null) {
+  sync(modules: Module[], media: Record<string, MediaAsset>, palette: Palette | null, overlay?: OverlaySettings) {
     if (!this.ready) return;
+    this.lastMedia = media;
     const seen = new Set<string>();
 
     for (const module of modules) {
       seen.add(module.id);
       let node = this.nodes.get(module.id);
-      const sig = fillSignature(module.fill) + '|' + cropRectSignature(module.fill);
+      const hasEffects = hasActiveEffects(module.effects);
+      const sig = fillSignature(module.fill) + '|' + cropRectSignature(module.fill) + '|' + effectsSignature(module.effects);
 
       if (!node) {
         const container = new Container();
@@ -248,30 +331,32 @@ export class FieldRenderer {
           node.content = rebuilt;
         }
         node.fillSignature = sig;
-      } else if (module.fill.kind === 'image' || module.fill.kind === 'video') {
-        // Same media, but crop or size may have changed, or a late-loading
-        // texture may now be available.
+      } else if (!hasEffects && (module.fill.kind === 'image' || module.fill.kind === 'video') && node.content instanceof Sprite) {
+        // Same media, but a late-loading texture may now be available.
         const rebuilt = this.buildContent(module, media, palette, node);
-        if (node.content instanceof Sprite && rebuilt instanceof Sprite) {
+        if (rebuilt instanceof Sprite) {
           node.content.texture = rebuilt.texture;
           node.content.width = module.w;
           node.content.height = module.h;
           node.content.tint = rebuilt.tint;
         }
-      } else if (module.fill.kind === 'gradient' && node.content instanceof Sprite) {
-        node.content.width = module.w;
-        node.content.height = module.h;
-      } else if (module.fill.kind === 'generator' && node.content instanceof Sprite) {
-        node.content.width = module.w;
-        node.content.height = module.h;
-      } else if (module.fill.kind === 'color' && node.content instanceof Graphics) {
+      } else if (!hasEffects && module.fill.kind === 'color' && node.content instanceof Graphics) {
         node.content.clear();
         node.content.rect(0, 0, module.w, module.h).fill(module.fill.color);
+      } else if (node.content instanceof Sprite && (hasEffects || module.fill.kind === 'gradient' || module.fill.kind === 'generator')) {
+        if (node.rasterPlaceholder) {
+          // Media for this raster (image/video + effects) wasn't ready last
+          // time — retry the full raster now that it might be.
+          this.buildContent(module, media, palette, node);
+        } else {
+          node.content.width = module.w;
+          node.content.height = module.h;
+        }
       }
 
       this.applyCommonProps(node, module);
 
-      if (module.fill.kind === 'generator' && ANIMATED_GENERATORS.has(module.fill.generator) && node.generatorCtx === undefined && node.generatorCanvas) {
+      if (needsContinuousRedraw(module) && node.generatorCtx === undefined && node.generatorCanvas) {
         node.generatorCtx = node.generatorCanvas.getContext('2d')!;
       }
     }
@@ -284,6 +369,10 @@ export class FieldRenderer {
         this.nodes.delete(id);
       }
     }
+
+    if (overlay) {
+      buildOverlay(this.overlayLayer, modules, this.canvasSize.w, this.canvasSize.h, overlay);
+    }
   }
 
   /** Called every frame (or on a throttled interval) to redraw animated procedural fills. */
@@ -291,8 +380,7 @@ export class FieldRenderer {
     if (!this.ready) return;
     const now = performance.now();
     for (const module of modules) {
-      if (module.fill.kind !== 'generator') continue;
-      if (!ANIMATED_GENERATORS.has(module.fill.generator)) continue;
+      if (!needsContinuousRedraw(module)) continue;
       const node = this.nodes.get(module.id);
       if (!node || !node.generatorCanvas) continue;
       if (now - node.lastGeneratorDraw < GENERATOR_UPDATE_INTERVAL) continue;
@@ -303,7 +391,8 @@ export class FieldRenderer {
         node.generatorCanvas.width = dim.w;
         node.generatorCanvas.height = dim.h;
       }
-      renderGenerator(ctx, { width: dim.w, height: dim.h, fill: module.fill, palette, time: this.elapsed });
+      this.drawBaseFill(ctx, dim.w, dim.h, module, this.lastMedia, palette);
+      if (hasActiveEffects(module.effects)) applyEffects(ctx, dim.w, dim.h, module.effects, this.elapsed);
       if (node.content instanceof Sprite) {
         node.content.texture.source.update();
       }
